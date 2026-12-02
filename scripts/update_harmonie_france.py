@@ -17,7 +17,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -213,6 +213,13 @@ class DepartmentData:
     global_point_ids: np.ndarray
     points: list[list[Any]]
     communes: list[list[Any]]
+    # Points au large (config/points-mer.json), sans commune : publiés à part
+    # sous la clé « mer » pour que les cartes colorent la mer avec de vraies
+    # valeurs. Les tableaux « points » et « forecast » restent inchangés.
+    sea_global_ids: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=np.int64)
+    )
+    sea_points: list[list[Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -231,6 +238,11 @@ def parse_args() -> argparse.Namespace:
         "--catalog",
         default="config/communes-france.json",
         help="Catalogue compact construit par build_commune_catalog.py",
+    )
+    parser.add_argument(
+        "--sea-points",
+        default=str(Path(__file__).resolve().parents[1] / "config" / "points-mer.json"),
+        help="Points au large publiés à part (clé « mer » des départements)",
     )
     parser.add_argument(
         "--output-dir",
@@ -260,7 +272,72 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def load_catalog(path: Path) -> NationalCatalog:
+def load_sea_points(path: Path | None) -> dict[str, list[tuple[float, float]]]:
+    """Points au large par département ({} si le fichier est absent)."""
+
+    if path is None or not path.is_file():
+        return {}
+    with path.open("r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+    return {
+        str(code).upper(): [(float(entry[0]), float(entry[1])) for entry in entries]
+        for code, entries in (payload.get("departements") or {}).items()
+    }
+
+
+def rotated_grid_index(
+    grid: dict[str, Any], latitude: float, longitude: float
+) -> tuple[int, float, float] | None:
+    """Indice du point de la grille HARMONIE (latitude/longitude tournées)
+    le plus proche d'un point géographique, avec ses coordonnées
+    géographiques. None hors grille ou si la grille n'est pas décrite."""
+
+    try:
+        ni = int(grid["ni"])
+        nj = int(grid["nj"])
+        lat_first = float(grid["latitude_first"])
+        lon_first = float(grid["longitude_first"])
+        lat_last = float(grid["latitude_last"])
+        lon_last = float(grid["longitude_last"])
+        pole_lat = float(grid["latitude_southern_pole"])
+        pole_lon = float(grid["longitude_southern_pole"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    step_lon = (lon_last - lon_first) / (ni - 1)
+    step_lat = (lat_last - lat_first) / (nj - 1)
+    theta = math.radians(90.0 + pole_lat)
+    phi = math.radians(pole_lon)
+
+    lat_r, lon_r = math.radians(latitude), math.radians(longitude)
+    x = math.cos(lat_r) * math.cos(lon_r)
+    y = math.cos(lat_r) * math.sin(lon_r)
+    z = math.sin(lat_r)
+    x, y = x * math.cos(phi) + y * math.sin(phi), -x * math.sin(phi) + y * math.cos(phi)
+    x, z = x * math.cos(theta) + z * math.sin(theta), -x * math.sin(theta) + z * math.cos(theta)
+    rot_lat = math.degrees(math.asin(max(-1.0, min(1.0, z))))
+    rot_lon = math.degrees(math.atan2(y, x))
+
+    column = int(round((rot_lon - lon_first) / step_lon))
+    row = int(round((rot_lat - lat_first) / step_lat))
+    if not (0 <= column < ni and 0 <= row < nj):
+        return None
+
+    # Coordonnées géographiques du nœud retenu (rotation inverse).
+    node_lat = math.radians(lat_first + row * step_lat)
+    node_lon = math.radians(lon_first + column * step_lon)
+    x = math.cos(node_lat) * math.cos(node_lon)
+    y = math.cos(node_lat) * math.sin(node_lon)
+    z = math.sin(node_lat)
+    x, z = x * math.cos(theta) - z * math.sin(theta), x * math.sin(theta) + z * math.cos(theta)
+    x, y = x * math.cos(phi) - y * math.sin(phi), x * math.sin(phi) + y * math.cos(phi)
+    return (
+        row * ni + column,
+        math.degrees(math.asin(max(-1.0, min(1.0, z)))),
+        math.degrees(math.atan2(y, x)),
+    )
+
+
+def load_catalog(path: Path, sea_points_path: Path | None = None) -> NationalCatalog:
     with path.open("r", encoding="utf-8") as handle:
         payload = json.load(handle)
     if payload.get("schema_version") != 1:
@@ -318,6 +395,15 @@ def load_catalog(path: Path) -> NationalCatalog:
         raise RuntimeError(
             f"Nombre inattendu de départements métropolitains : {len(departments)}"
         )
+
+    point_latitudes, point_longitudes = add_sea_points(
+        departments,
+        dict(payload.get("model_grid") or {}),
+        model_indexes,
+        point_latitudes,
+        point_longitudes,
+        load_sea_points(sea_points_path),
+    )
     LOGGER.info(
         "Catalogue chargé : %s communes, %s points, %s départements",
         len(raw_communes),
@@ -331,6 +417,73 @@ def load_catalog(path: Path) -> NationalCatalog:
         point_latitudes=point_latitudes,
         point_longitudes=point_longitudes,
         departments=departments,
+    )
+
+
+def add_sea_points(
+    departments: dict[str, DepartmentData],
+    grid: dict[str, Any],
+    model_indexes: list[int],
+    point_latitudes: np.ndarray,
+    point_longitudes: np.ndarray,
+    sea_by_department: dict[str, list[tuple[float, float]]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Ajoute les points au large à la fin du catalogue (jamais rattachés à
+    une commune). Sans effet si le calcul d'indice ne retrouve pas les
+    indices du catalogue (grille différente) : la publication reste
+    identique à celle d'avant, sans clé « mer »."""
+
+    if not sea_by_department:
+        return point_latitudes, point_longitudes
+    sample = range(0, len(model_indexes), max(1, len(model_indexes) // 200))
+    for position in sample:
+        found = rotated_grid_index(
+            grid, float(point_latitudes[position]), float(point_longitudes[position])
+        )
+        if found is None or found[0] != model_indexes[position]:
+            LOGGER.warning(
+                "Points au large ignorés : indice de grille non vérifié "
+                "(point %s du catalogue)",
+                position,
+            )
+            return point_latitudes, point_longitudes
+
+    position_of = {index: position for position, index in enumerate(model_indexes)}
+    extra_latitudes: list[float] = []
+    extra_longitudes: list[float] = []
+    for code, targets in sorted(sea_by_department.items()):
+        department = departments.get(code)
+        if department is None:
+            continue
+        sea_ids: list[int] = []
+        sea_compact: list[list[Any]] = []
+        for latitude, longitude in targets:
+            found = rotated_grid_index(grid, latitude, longitude)
+            if found is None:
+                continue
+            model_index, node_latitude, node_longitude = found
+            global_id = position_of.get(model_index)
+            if global_id is None:
+                global_id = len(model_indexes)
+                position_of[model_index] = global_id
+                model_indexes.append(model_index)
+                extra_latitudes.append(node_latitude)
+                extra_longitudes.append(node_longitude)
+            if global_id in sea_ids:
+                continue
+            sea_ids.append(global_id)
+            sea_compact.append(
+                [model_index, round(node_latitude, 5), round(node_longitude, 5)]
+            )
+        departments[code] = replace(
+            department,
+            sea_global_ids=np.asarray(sea_ids, dtype=np.int64),
+            sea_points=sea_compact,
+        )
+    LOGGER.info("Points au large ajoutés : %s", len(extra_latitudes))
+    return (
+        np.concatenate([point_latitudes, np.asarray(extra_latitudes, dtype=np.float64)]),
+        np.concatenate([point_longitudes, np.asarray(extra_longitudes, dtype=np.float64)]),
     )
 
 
@@ -1658,6 +1811,11 @@ def decode_national_archive(
         code: (forecast_directory / f"{code}.ndjson").open("w", encoding="utf-8")
         for code in catalog.departments
     }
+    sea_handles = {
+        code: (forecast_directory / f"{code}.mer.ndjson").open("w", encoding="utf-8")
+        for code, department in catalog.departments.items()
+        if len(department.sea_global_ids)
+    }
 
     grid = NationalGrid(catalog)
     running_state: dict[str, np.ndarray] | None = None
@@ -1709,6 +1867,19 @@ def decode_national_archive(
                         separators=(",", ":"),
                     )
                     line_handles[code].write("\n")
+                for code, handle in sea_handles.items():
+                    json.dump(
+                        [
+                            iso_time,
+                            compact_rows(
+                                transformed, catalog.departments[code].sea_global_ids
+                            ),
+                        ],
+                        handle,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    handle.write("\n")
 
                 map_step = {
                     "values": step["map_values"],
@@ -1753,6 +1924,8 @@ def decode_national_archive(
                 temporary_grib.unlink(missing_ok=True)
     finally:
         for handle in line_handles.values():
+            handle.close()
+        for handle in sea_handles.values():
             handle.close()
         temporary_grib.unlink(missing_ok=True)
 
@@ -1860,7 +2033,35 @@ def decode_national_archive(
                         output.write(",")
                     output.write(line.strip())
                     first = False
-            output.write("]}\n")
+            output.write("]")
+            sea_lines = forecast_directory / f"{code}.mer.ndjson"
+            if len(department.sea_global_ids) and sea_lines.is_file():
+                # Clé « mer » : points au large (sans commune) et leurs
+                # prévisions, mêmes colonnes que « forecast ».
+                output.write(',"mer":{"points":')
+                json.dump(
+                    [
+                        point + [json_number(model_altitudes[int(global_id)], integer=True)]
+                        for point, global_id in zip(
+                            department.sea_points, department.sea_global_ids
+                        )
+                    ],
+                    output,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                output.write(',"forecast":[')
+                first = True
+                with sea_lines.open("r", encoding="utf-8") as lines:
+                    for line in lines:
+                        if not line.strip():
+                            continue
+                        if not first:
+                            output.write(",")
+                        output.write(line.strip())
+                        first = False
+                output.write("]}")
+            output.write("}\n")
 
         size = destination.stat().st_size
         total_size += size
@@ -1929,7 +2130,7 @@ def main() -> int:
     if not 1 <= args.forecast_hours <= 60:
         raise ValueError("forecast-hours doit être compris entre 1 et 60")
 
-    catalog = load_catalog(Path(args.catalog))
+    catalog = load_catalog(Path(args.catalog), Path(args.sea_points))
     temporary_archive: Path | None = None
     source: dict[str, Any]
 
