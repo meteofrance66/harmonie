@@ -3,7 +3,9 @@ name: Mise à jour HARMONIE France
 on:
   schedule:
     # 4 runs par jour au maximum (le KNMI publie toutes les 3 h ; le script s'arrête vite si le run est déjà publié).
-    - cron: "20 3,9,15,21 * * *"
+    # Secours seulement (4 dec. 2026) : le calcul principal tourne toutes les 3 h sur le runner GitLab du VPS3.1 (a :20).
+    # Ici 2 passages par jour, decales, pour ne pas solliciter KNMI en double.
+    - cron: "50 5,17 * * *"
   workflow_dispatch:
     inputs:
       force:
