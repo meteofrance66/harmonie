@@ -973,6 +973,8 @@ def parse_grib_file(
         "valid_time": None,
         "precip_start_step": None,
         "precip_end_step": None,
+        # (startStep, endStep) de chaque champ cumulé : startStep 0 = cumul depuis le début du run.
+        "accum_steps": {},
         "values": {},
         "rotations": None,
         "map_values": {} if want_map_fields else None,
@@ -1000,6 +1002,11 @@ def parse_grib_file(
                 if name == "precipitation_raw_mm":
                     step["precip_start_step"] = base.safe_get_long(gid, "startStep")
                     step["precip_end_step"] = base.safe_get_long(gid, "endStep")
+                if name in ACCUMULATED_PARAMETERS:
+                    step["accum_steps"][name] = (
+                        base.safe_get_long(gid, "startStep"),
+                        base.safe_get_long(gid, "endStep"),
+                    )
                 if name == "wind_u_ms":
                     step["rotations"] = grid.rotations(gid)
                 if want_map_fields:
@@ -1035,6 +1042,40 @@ def rounded(values: np.ndarray, decimals: int) -> np.ndarray:
     return np.round(values, decimals)
 
 
+# Champs que KNMI publie en cumul depuis le début du run (timeRangeIndicator 4, startStep 0) : la neige (184) et le grésil
+# l'étaient aussi, mais seules les précipitations étaient remises à l'heure. Résultat (corrigé le 23/12/2026) : snowfall_mm et
+# graupel_mm ne baissaient jamais, « Neige sur 1 h » montrait le cumul du run, « Accumulation de neige » le cumul des cumuls,
+# et le picto neige, les risques de neige et les indices d'orage restaient allumés jusqu'à la fin du run.
+ACCUMULATED_PARAMETERS = {
+    "precipitation_raw_mm",
+    "convective_precipitation_raw_mm",
+    "snowfall_raw_mm",
+    "graupel_raw_mm",
+}
+
+
+def hourly_from_run_total(
+    step: dict[str, Any],
+    name: str,
+    values: np.ndarray,
+    previous: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Valeur de l'échéance d'un champ cumulé depuis le début du run, et le cumul à garder pour l'échéance suivante.
+
+    Le pas du champ lui-même (startStep, endStep) décide ; à défaut, celui des précipitations. Un champ qui n'est pas
+    cumulé depuis le début du run (startStep > 0) est rendu tel quel.
+    """
+    values = np.maximum(values, 0.0)
+    start, end = step.get("accum_steps", {}).get(name) or (
+        step.get("precip_start_step"),
+        step.get("precip_end_step"),
+    )
+    if start == 0 and end is not None:
+        hourly = values.copy() if previous is None else np.maximum(values - previous, 0.0)
+        return hourly, values.copy()
+    return values.copy(), previous
+
+
 def transform_step(
     step: dict[str, Any],
     state: dict[str, np.ndarray] | None,
@@ -1042,6 +1083,8 @@ def transform_step(
     state = state or {}
     previous_cumulative = state.get("precip_cumulative")
     previous_convective_cumulative = state.get("convective_precip_cumulative")
+    previous_snowfall_cumulative = state.get("snowfall_cumulative")
+    previous_graupel_cumulative = state.get("graupel_cumulative")
     raw = step["values"]
     temperature_calc = raw["temperature_k"] - 273.15
     humidity_calc = normalize_relative_humidity(raw["humidity_pct"])
@@ -1056,7 +1099,10 @@ def transform_step(
     surface_pressure = raw["surface_pressure_pa"] / 100.0
     surface_temperature = rounded(raw["surface_temperature_k"] - 273.15, 0)
     model_altitude_m = rounded(raw["surface_geopotential_m2s2"] / 9.80665, 0)
-    snowfall = rounded(np.maximum(raw["snowfall_raw_mm"], 0.0), 1)
+    snowfall_hourly, previous_snowfall_cumulative = hourly_from_run_total(
+        step, "snowfall_raw_mm", raw["snowfall_raw_mm"], previous_snowfall_cumulative
+    )
+    snowfall = rounded(snowfall_hourly, 1)
     snow_depth_cm = rounded(np.maximum(raw["snow_depth_m"], 0.0) * 100.0, 1)
     snow_water_equivalent = rounded(np.maximum(raw["snow_water_equivalent_mm"], 0.0), 1)
 
@@ -1096,7 +1142,10 @@ def transform_step(
     else:
         convective_precipitation = convective_precipitation_raw.copy()
     convective_precipitation = rounded(convective_precipitation, 1)
-    graupel = rounded(np.maximum(raw["graupel_raw_mm"], 0.0), 2)
+    graupel_hourly, previous_graupel_cumulative = hourly_from_run_total(
+        step, "graupel_raw_mm", raw["graupel_raw_mm"], previous_graupel_cumulative
+    )
+    graupel = rounded(graupel_hourly, 2)
 
     angle = np.radians(step["rotations"])
     east, north = rotate_uv(raw["wind_u_ms"], raw["wind_v_ms"], angle)
@@ -1533,12 +1582,14 @@ def transform_step(
     temperature_min = running_min("temperature_min", temperature)
     gust_max = running_max("gust_max", gust_speed)
     previous_snow_cumulative = state.get("snow_cumulative")
-    snow_cumulative = (
-        snowfall.copy()
+    # Somme des neiges horaires non arrondies (gardée telle quelle d'une échéance à l'autre) : elle redonne le cumul du KNMI
+    # depuis le début du run, sans perdre l'arrondi de chaque heure là où il neige très peu.
+    snow_cumulative_sum = (
+        snowfall_hourly.copy()
         if previous_snow_cumulative is None
-        else previous_snow_cumulative + np.nan_to_num(snowfall, nan=0.0)
+        else previous_snow_cumulative + np.nan_to_num(snowfall_hourly, nan=0.0)
     )
-    snow_cumulative = rounded(snow_cumulative, 1)
+    snow_cumulative = rounded(snow_cumulative_sum, 1)
     snow_phase[np.isfinite(snowfall) & (snowfall >= 0.05) & ~precip_present] = 3
 
     return (
@@ -1610,10 +1661,12 @@ def transform_step(
         {
             "precip_cumulative": previous_cumulative,
             "convective_precip_cumulative": previous_convective_cumulative,
+            "snowfall_cumulative": previous_snowfall_cumulative,
+            "graupel_cumulative": previous_graupel_cumulative,
             "temperature_max": temperature_max,
             "temperature_min": temperature_min,
             "gust_max": gust_max,
-            "snow_cumulative": snow_cumulative,
+            "snow_cumulative": snow_cumulative_sum,
         },
     )
 
@@ -1886,6 +1939,7 @@ def decode_national_archive(
                     "rotations": step["map_rotations"],
                     "precip_start_step": step["precip_start_step"],
                     "precip_end_step": step["precip_end_step"],
+                    "accum_steps": step["accum_steps"],
                 }
                 map_transformed, map_running_state = transform_step(
                     map_step, map_running_state
